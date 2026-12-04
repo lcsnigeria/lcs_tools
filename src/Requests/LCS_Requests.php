@@ -292,7 +292,7 @@ class LCS_Requests
                     $this->send_json_response([
                         'success' => false,
                         'data' => $this->generate_nonce()
-                    ]);
+                    ], 403);
                 }
                 $this->send_json_success($this->generate_nonce());
             }

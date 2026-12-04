@@ -251,7 +251,11 @@ class LCS_TemplateOps
         }
         if ($setJsonLd) {
             $out .= '<script type="application/ld+json">'
-                  . json_encode($jsonLd, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)
+                  . json_encode(
+                      $jsonLd,
+                      JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
+                      | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT
+                  )
                   . '</script>' . "\n";
         }
         if ($setOg) {
