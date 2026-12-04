@@ -8,22 +8,22 @@ use LCSNG\Tools\WorldData\LCS_CurrencyConverter;
  * 
  * Base Abstract Payment Gateway Adapter.
  *
- * Provides shared input validation, request payload normalization, currency conversion utilities,
+ * Provides shared input validation, request payload normalization, currency formatting utilities,
  * and standardized response formatting for all concrete payment gateway adapters implementing
  * {@see GatewayInterface}.
  *
  * ### Core Responsibilities:
  * - **Input Validation (`validateRequestData`):** Enforces presence of required base fields
- *   (`email`, `amount`, `currency`), positive numeric amounts, `USD` as the canonical input currency,
+ *   (`email`, `amount`, `currency`), positive numeric amounts, gateway-specific supported currencies,
  *   and valid checkout and payment modes.
  * - **Outbound Request Normalization (`buildRequestFields`):** Translates unified 14-key payment
- *   inputs into provider-specific API schemas (converting `USD` to `NGN` kobo for Paystack, and
- *   mapping `checkout_mode`, `payment_mode`, `line_items`, and Stripe Connect `transfer_data` for Stripe).
+ *   inputs into provider-specific API schemas (native currency minor units for Paystack and Stripe,
+ *   plus `checkout_mode`, `payment_mode`, `line_items`, and Stripe Connect `transfer_data`).
  * - **Inbound Response Normalization (`normalizeInitializationResponse` & `normalizeVerificationResponse`):**
  *   Transforms heterogeneous raw provider payloads or SDK objects into uniform 19-key initialization
  *   and 22-key verification arrays, ensuring non-throwing fault tolerance on API or FX conversion errors.
- * - **Stateless FX Helpers (`convertDollarToNaira` & `convertNairaToDollar`):** Integrates with
- *   {@see \LCSNG\Tools\CurrencyConverter\LCS_CurrencyConverter} using runtime-injected API keys.
+ * - **Stateless FX Helper (`convertNairaToDollar`):** Estimates the USD equivalent of Paystack NGN
+ *   verification amounts using an optional runtime-injected API key.
  *
  * @package LCSNG\Tools\Payments
  * @see     \LCSNG\Tools\Payments\GatewayInterface
@@ -34,19 +34,31 @@ use LCSNG\Tools\WorldData\LCS_CurrencyConverter;
 abstract class GatewayAbstract implements GatewayInterface 
 {
     const REQUIRED_FIELDS = ['email', 'amount', 'currency'];
-    const BASE_CURRENCY = 'USD'; // Base currency for conversion
+    // Used only when a response omits its currency; accepted inputs are gateway-specific.
+    const BASE_CURRENCY = 'USD';
+
+    /**
+     * Currencies accepted by the implemented gateway adapters.
+     *
+     * Paystack currencies are subject to the merchant account's country and
+     * Paystack's account configuration.
+     */
+    public const SUPPORTED_CURRENCIES = [
+        'stripe'   => ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'CHF', 'JPY'],
+        'paystack' => ['USD', 'NGN'],
+    ];
 
     /**
      * Validate and normalize unified payment initialization fields into gateway-specific API payloads.
      *
-     * Enforces USD as the base input currency across the application and transforms normalized keys
-     * into the exact schema required by the target gateway:
-     * - **Paystack:** Converts USD amount to NGN kobo (`int`), presets `currency` to `'NGN'`, maps
+     * Validates the input currency against the target gateway and transforms normalized keys
+     * into the exact schema required by that gateway:
+     * - **Paystack:** Sends USD or NGN amounts in minor units using the requested currency, maps
      *   `callback_url`, `channels`, `subaccount`, and folds `cancel_url` (`cancel_action`),
      *   `customer` (`customer_code`), and `expires_at` into `metadata`.
      * - **Stripe:** Configures `ui_mode` (`hosted`|`embedded`), `mode` (`payment`|`subscription`),
      *   enforces mutual exclusion between `customer` and `customer_email`, builds `line_items` in
-     *   USD cents, appends `{CHECKOUT_SESSION_ID}` to `success_url`/`return_url`, flattens `metadata`
+     *   the requested currency's minor units, appends `{CHECKOUT_SESSION_ID}` to `success_url`/`return_url`, flattens `metadata`
      *   to scalar strings, and nests `subaccount` inside `transfer_data.destination`.
      *
      * @param string $gateway Target payment gateway identifier (`'paystack'`, `'stripe'`, `'paypal'`).
@@ -68,8 +80,8 @@ abstract class GatewayAbstract implements GatewayInterface
      *     expires_at?: int|string|null
      * } $fields Unified input parameters:
      *   - `email` (required): Customer email address.
-     *   - `amount` (required): Positive payment amount in USD (major units, e.g., `25.50`).
-     *   - `currency` (required): Must match `self::BASE_CURRENCY` (`'USD'`).
+     *   - `amount` (required): Positive payment amount in the selected currency's major units.
+     *   - `currency` (required): Supported for the selected gateway. See `SUPPORTED_CURRENCIES`.
      *   - `customer` (optional): Gateway customer ID/code (`cus_...` for Stripe, `CUS_...` for Paystack).
      *   - `reference` (optional): Merchant-generated unique transaction reference.
      *   - `success_url` (optional): Post-checkout redirect URL for Stripe (`success_url` or embedded `return_url`).
@@ -82,17 +94,17 @@ abstract class GatewayAbstract implements GatewayInterface
      *   - `payment_mode` (optional): Billing type (`'payment'` default or `'subscription'`).
      *   - `subaccount` (optional): Connected account/subaccount ID (`ACCT_...` or `acct_...`) for split/destination payouts.
      *   - `expires_at` (optional): Unix timestamp or date string specifying session expiration.
-     * @param string $ccApiKey Currency converter API key for USD-to-NGN conversion (used by Paystack).
+     * @param string $ccApiKey Retained for subclass compatibility; currency conversion is not used to build charges.
      * 
      * @return array<string, mixed> Gateway-ready associative payload formatted for the target provider's initialization API.
      *
-     * @throws \InvalidArgumentException If required fields are missing, amount is invalid, currency is not USD, a Paystack subscription lacks `plan_id`, or gateway is unsupported.
-     * @throws \Exception If the target gateway is not yet implemented (e.g., `'paypal'`) or currency conversion fails.
+     * @throws \InvalidArgumentException If required fields are missing, the amount or currency is invalid, a Paystack subscription lacks `plan_id`, or the gateway is unsupported.
+     * @throws \Exception If the target gateway is not yet implemented (e.g., `'paypal'`).
      */
     protected function buildRequestFields(string $gateway, array $fields, string $ccApiKey = ''): array
     {
         // Validate the request data before normalizing it
-        $this->validateRequestData($fields);
+        $this->validateRequestData($fields, $gateway);
 
         $normalizedFields = [];
 
@@ -109,14 +121,11 @@ abstract class GatewayAbstract implements GatewayInterface
                     $planId = trim($planId);
                 }
 
-                if (empty(trim($ccApiKey))) {
-                    throw new \InvalidArgumentException("Currency converter API key is required for Paystack.");
-                }
-
+                $currency = strtoupper(trim($fields['currency']));
                 $normalizedFields = [
                     'email'    => $fields['email'],
-                    'currency' => 'NGN',
-                    'amount'   => (int) round($this->convertDollarToNaira((float) $fields['amount'] * 100, $ccApiKey)),
+                    'currency' => $currency,
+                    'amount'   => (int) round((float) $fields['amount'] * 100),
                 ];
 
                 if ($isSubscription) {
@@ -163,10 +172,18 @@ abstract class GatewayAbstract implements GatewayInterface
             case 'stripe':
                 $isEmbedded     = ($fields['checkout_mode'] ?? 'hosted') === 'embedded';
                 $isSubscription = ($fields['payment_mode'] ?? 'payment') === 'subscription';
-                $unitAmount     = (int) round((float) $fields['amount'] * 100);
+                $currency       = strtoupper(trim($fields['currency']));
+                $decimalPlaces  = $this->currencyDecimalPlaces($currency);
+                $unitAmount     = (int) round((float) $fields['amount'] * (10 ** $decimalPlaces));
+
+                if ($decimalPlaces === 0 && (float) $fields['amount'] !== floor((float) $fields['amount'])) {
+                    throw new \InvalidArgumentException(
+                        "Amount must be a whole number when currency is {$currency}."
+                    );
+                }
 
                 if ($unitAmount < 1) {
-                    throw new \InvalidArgumentException('Stripe amount must round to at least one cent.');
+                    throw new \InvalidArgumentException('Stripe amount must round to at least one minor currency unit.');
                 }
 
                 $normalizedFields = [
@@ -187,7 +204,7 @@ abstract class GatewayAbstract implements GatewayInterface
 
                 // Line Items (Currency lives inside price_data for Stripe Checkout)
                 $priceData = [
-                    'currency'     => 'usd',
+                    'currency'     => strtolower($currency),
                     'product_data' => [
                         'name' => $isSubscription ? 'Subscription Payment' : 'Order Payment',
                     ],
@@ -428,6 +445,12 @@ abstract class GatewayAbstract implements GatewayInterface
                     ]);
                 }
 
+                $currency = isset($raw['currency'])
+                    ? strtoupper((string) $raw['currency'])
+                    : $base['currency'];
+                $amount = isset($raw['amount_total'])
+                    ? $this->minorToMajorUnits((int) $raw['amount_total'], $currency)
+                    : $base['amount'];
                 $customerDetails = is_array($raw['customer_details'] ?? null) ? $raw['customer_details'] : $base['customer_data'];
                 if (!empty($raw['customer'])) {
                     $customerDetails['id'] = is_string($raw['customer']) ? $raw['customer'] : ($raw['customer']['id'] ?? null);
@@ -443,8 +466,8 @@ abstract class GatewayAbstract implements GatewayInterface
                     'checkout_mode'   => $raw['ui_mode'] ?? $base['checkout_mode'],
                     'payment_mode'    => $raw['mode'] ?? $base['payment_mode'],
                     'message'         => 'Checkout session created',
-                    'amount'          => isset($raw['amount_total']) ? ((int) $raw['amount_total']) / 100 : $base['amount'],
-                    'currency'        => isset($raw['currency']) ? strtoupper($raw['currency']) : $base['currency'],
+                    'amount'          => $amount,
+                    'currency'        => $currency,
                     'email'           => $raw['customer_email'] ?? ($customerDetails['email'] ?? $base['email']),
                     'customer_data'   => $customerDetails,
                     'payment_methods' => is_array($raw['payment_method_types'] ?? null) ? $raw['payment_method_types'] : $base['payment_methods'],
@@ -466,10 +489,8 @@ abstract class GatewayAbstract implements GatewayInterface
      *
      * Never throws on gateway or FX conversion errors; if verification fails, returns `'status' => false`
      * with safe `null`/`[]` defaults. Preserves the gateway's actual settled `amount` and uppercase `currency`
-     * (`NGN` for Paystack, `USD` for Stripe) while computing `'amount_in_dollar'` (falling back to `null`
-     * if NGN-to-USD conversion fails so verification itself is never disrupted). For Paystack, it is recalculated
-     * from NGN using the converter's cached/current rate, rather than a rate saved when checkout was initialized.
-     * Treat it as an estimate, not a reliable reconciliation value.
+     * while computing `'amount_in_dollar'` where possible. Paystack NGN amounts are converted using the
+     * converter's current rate, so that value is an estimate; for other non-USD currencies it is `null`.
      *
      * @param string       $gateway  Target payment gateway identifier (`'paystack'`, `'stripe'`, `'paypal'`).
      * @param array|object $response Raw associative array or SDK object (e.g., `\Stripe\Checkout\Session`) from the gateway's verify endpoint or webhook.
@@ -506,11 +527,9 @@ abstract class GatewayAbstract implements GatewayInterface
      *   - `checkout_status`: Lifecycle state of the checkout session (`'complete'`, `'open'`, `'expired'`, or Paystack status).
      *   - `checkout_url`: Hosted checkout URL if still open, otherwise `null`.
      *   - `checkout_code`: Embedded client secret if applicable, otherwise `null`.
-     *   - `amount`: Actual amount processed by the gateway in major currency units (`NGN` for Paystack, `USD` for Stripe).
-     *   - `amount_in_dollar`: USD equivalent (`float`) of `amount`; mirrors `amount` on Stripe, converted from NGN on Paystack (or `null` if conversion fails).
-     *     For Paystack, it is recalculated from NGN using the converter's cached/current rate, rather than a rate saved when checkout was initialized.
-     *     Treat it as an estimate, not a reliable reconciliation value.
-     *   - `currency`: Uppercase 3-letter ISO code of the actual charged currency (`'NGN'` or `'USD'`).
+     *   - `amount`: Actual amount processed by the gateway in major currency units.
+     *   - `amount_in_dollar`: USD equivalent (`float`) when known; `null` if conversion is unavailable. Paystack NGN conversion is an estimate based on the current rate.
+     *   - `currency`: Uppercase 3-letter ISO code of the actual charged currency.
      *   - `customer_data`: Customer details (`id`, `customer_code`, `email`, `name`, `phone`, `address`, etc.) or `[]`.
      *   - `subscription_data`: Recurring subscription/plan/invoice details (`subscription`, `invoice`, `plan`, `plan_object`, `subaccount`) or `[]`.
      *   - `metadata`: Custom key-value metadata attached during initialization or `[]`.
@@ -572,21 +591,22 @@ abstract class GatewayAbstract implements GatewayInterface
                 // Paystack returns "" (empty string) when metadata is empty
                 $metadata = is_array($data['metadata'] ?? null) ? $data['metadata'] : [];
 
-                // Exact charged amount in major units (e.g., Kobo -> Naira)
+                $currency = strtoupper((string) ($data['currency'] ?? 'NGN'));
                 $amountCharged = isset($data['amount']) && is_numeric($data['amount'])
-                    ? ((int) $data['amount']) / 100
+                    ? $this->minorToMajorUnits((int) $data['amount'], $currency)
                     : null;
 
-                // Safely convert NGN to USD; return null if converter fails so verification still succeeds
                 $amountInDollar = null;
                 if ($amountCharged !== null) {
-                    if ($amountCharged > 0) {
+                    if ($currency === 'USD') {
+                        $amountInDollar = $amountCharged;
+                    } elseif ($currency === 'NGN' && $amountCharged > 0 && trim($ccApiKey) !== '') {
                         try {
                             $amountInDollar = round($this->convertNairaToDollar($amountCharged, $ccApiKey), 2);
                         } catch (\Throwable $e) {
                             $amountInDollar = null;
                         }
-                    } else {
+                    } elseif ($currency === 'NGN' && $amountCharged === 0.0) {
                         $amountInDollar = 0.0;
                     }
                 }
@@ -626,7 +646,7 @@ abstract class GatewayAbstract implements GatewayInterface
                     'checkout_code'      => null,
                     'amount'             => $amountCharged,
                     'amount_in_dollar'   => $amountInDollar,
-                    'currency'           => isset($data['currency']) ? strtoupper($data['currency']) : 'NGN',
+                    'currency'           => $currency,
                     'customer_data'      => is_array($data['customer'] ?? null) ? $data['customer'] : [],
                     'subscription_data'  => $subscriptionData,
                     'metadata'           => $metadata,
@@ -696,7 +716,12 @@ abstract class GatewayAbstract implements GatewayInterface
                     && (int) $invoicePaidAt > 0
                     ? date('c', (int) $invoicePaidAt)
                     : null;
-                $amountCharged = isset($raw['amount_total']) ? ((int) $raw['amount_total']) / 100 : null;
+                $currency = isset($raw['currency'])
+                    ? strtoupper((string) $raw['currency'])
+                    : self::BASE_CURRENCY;
+                $amountCharged = isset($raw['amount_total'])
+                    ? $this->minorToMajorUnits((int) $raw['amount_total'], $currency)
+                    : null;
 
                 return array_merge($base, [
                     'status'             => true,
@@ -707,8 +732,8 @@ abstract class GatewayAbstract implements GatewayInterface
                     'checkout_url'       => $raw['url'] ?? null,
                     'checkout_code'      => $raw['client_secret'] ?? null,
                     'amount'             => $amountCharged,
-                    'amount_in_dollar'   => $amountCharged, // Already USD
-                    'currency'           => isset($raw['currency']) ? strtoupper($raw['currency']) : self::BASE_CURRENCY,
+                    'amount_in_dollar'   => $currency === 'USD' ? $amountCharged : null,
+                    'currency'           => $currency,
                     'customer_data'      => $customerData,
                     'subscription_data'  => $subscriptionData,
                     'metadata'           => is_array($raw['metadata'] ?? null) ? $raw['metadata'] : [],
@@ -729,8 +754,14 @@ abstract class GatewayAbstract implements GatewayInterface
         }
     }
 
-    private function validateRequestData(array $fields): void
+    private function validateRequestData(array $fields, string $gateway): void
     {
+        $gatewayName = strtolower(trim($gateway));
+        $supportedCurrencies = self::SUPPORTED_CURRENCIES[$gatewayName] ?? null;
+        if ($supportedCurrencies === null) {
+            throw new \InvalidArgumentException("Unsupported payment gateway: {$gateway}");
+        }
+
         // Validate that all required fields are present and valid
         foreach (self::REQUIRED_FIELDS as $field) {
             if (!array_key_exists($field, $fields)) {
@@ -741,9 +772,20 @@ abstract class GatewayAbstract implements GatewayInterface
         if (!is_numeric($fields['amount']) || $fields['amount'] <= 0) {
             throw new \InvalidArgumentException("Invalid amount: {$fields['amount']}");
         }
-        // Validate that the currency is USD
-        if (strtoupper($fields['currency']) !== self::BASE_CURRENCY) {
-            throw new \InvalidArgumentException("Unsupported currency: {$fields['currency']}. Only USD is supported. Value is normalized to NGN for Paystack.");
+        if (!is_string($fields['currency'])) {
+            throw new \InvalidArgumentException('Payment currency must be a string.');
+        }
+
+        $currency = strtoupper(trim($fields['currency']));
+        if (!in_array($currency, $supportedCurrencies, true)) {
+            throw new \InvalidArgumentException(
+                sprintf(
+                    "Unsupported currency '%s' for %s. Supported currencies: %s.",
+                    $currency,
+                    $gatewayName,
+                    implode(', ', $supportedCurrencies)
+                )
+            );
         }
 
         foreach ([
@@ -765,50 +807,21 @@ abstract class GatewayAbstract implements GatewayInterface
         }
     }
 
-    /**
-     * Convert dollar amount to Nigerian Naira (NGN)
-     *
-     * Converts a dollar amount to NGN using the currency converter API.
-     * Supports conversion from major currencies like USD and EUR.
-     * 
-     * @param float $amount Amount to convert
-     * @param string $ccApiKey Currency converter API key
-     *
-     * @return float Converted amount in NGN
-     *
-     * @throws \Exception If conversion fails or invalid currency is provided
-     */
-    private function convertDollarToNaira(float $amount, string $ccApiKey): float
+    private function currencyDecimalPlaces(string $currency): int
     {
-        try {
-            if ($amount <= 0) {
-                throw new \Exception("Amount must be greater than zero");
-            }
+        return strtoupper($currency) === 'JPY' ? 0 : 2;
+    }
 
-            $converter = new LCS_CurrencyConverter([
-                'apiProvider' => 'exchangerate-api',
-                'apiKey' => $ccApiKey,
-                'baseCurrency' => 'USD'
-            ]);
-
-            // Convert currency
-            $ngnAmount = $converter->convertRates('USD', 'NGN', $amount);
-
-            if (empty($ngnAmount) || !is_numeric($ngnAmount)) {
-                throw new \Exception('Invalid conversion result received');
-            }
-
-            return floatval($ngnAmount);
-        } catch (\Throwable $e) {
-            throw new \Exception('Error converting Dollar to Naira: ' . $e->getMessage());
-        }
+    private function minorToMajorUnits(int $amount, string $currency): float
+    {
+        return $amount / (10 ** $this->currencyDecimalPlaces($currency));
     }
 
     /**
      * Convert Nigerian Naira (NGN) amount to US Dollar (USD)
      *
      * Converts a NGN amount to USD using the currency converter API.
-     * Supports conversion from major currencies like NGN and EUR.
+     * Converts NGN verification amounts to an estimated USD equivalent.
      * 
      * @param float $amount Amount in NGN to convert
      * @param string $ccApiKey Currency converter API key

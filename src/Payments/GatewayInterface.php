@@ -10,8 +10,10 @@ namespace LCSNG\Tools\Payments;
  * (e.g., Paystack, Stripe, PayPal) within the `LCSNG\Tools\Payments` ecosystem.
  *
  * ### Contract Guarantees:
- * - **USD-First Input:** All implementations accept amounts in `USD` (major units) and handle
- *   any gateway-specific currency conversions internally (such as USD to NGN kobo for Paystack).
+ * - **Gateway-Supported Currency Input:** Each adapter accepts amounts in major units and validates
+ *   the currency against the gateway's supported currency list (`GatewayAbstract::SUPPORTED_CURRENCIES`).
+ *   Paystack accepts native `USD` and `NGN` amounts; Stripe accepts `USD`, `EUR`, `GBP`, `CAD`, `AUD`,
+ *   `CHF`, and `JPY`. `NGN` is Paystack-only.
  * - **Uniform Output Shapes:** Both `initializePayment()` (19 keys) and `verifyPayment()` (22 keys)
  *   return identical associative array structures across all providers so controllers and services
  *   remain completely gateway-agnostic.
@@ -46,8 +48,8 @@ interface GatewayInterface
      *     expires_at?: int|string|null
      * } $fields Unified payment initialization parameters:
      *   - `email` (required): Customer email address.
-     *   - `amount` (required): Positive charge amount in `USD` (major units, e.g., `50.00`).
-     *   - `currency` (required): Must be `'USD'`.
+     *   - `amount` (required): Positive charge amount in the selected currency's major units (e.g., `50.00` USD or `500` JPY).
+     *   - `currency` (required): Must be supported by the selected gateway. See `GatewayAbstract::SUPPORTED_CURRENCIES`.
      *   - `customer` (optional): Existing gateway customer ID/code (`cus_...` or `CUS_...`).
      *   - `reference` (optional): Unique merchant transaction reference (also acts as Stripe `idempotency_key`).
      *   - `success_url` (optional): Post-checkout redirect URL for Stripe (`success_url` or embedded `return_url`).
@@ -122,8 +124,8 @@ interface GatewayInterface
      *     message: string,
      *     last_payment_error: array<string, mixed>|string|null
      * } Standardized 22-key verification response array.
-     * For Paystack, `amount_in_dollar` is recalculated from NGN using the converter's cached/current rate,
-     * rather than a rate saved when checkout was initialized. Treat it as an estimate, not a reliable reconciliation value.
+     * `amount_in_dollar` is populated when the gateway currency is USD or a supported conversion is available;
+     * otherwise it is `null`. Paystack's NGN-to-USD conversion uses the current rate and is only an estimate.
      */
     public function verifyPayment(string $reference): array;
 }

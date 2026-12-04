@@ -9,13 +9,12 @@ use LCSNG\Tools\Payments\GatewayAbstract;
  * Stripe Payment Gateway Adapter.
  *
  * Implements standardized payment initialization and verification against Stripe's Checkout Sessions API
- * using the official `stripe-php` SDK (`\Stripe\StripeClient`) while adhering to the application's
- * USD-first payment architecture.
+ * using the official `stripe-php` SDK (`\Stripe\StripeClient`) while accepting the adapter's
+ * supported native payment currencies.
  *
  * ### Architectural Behavior:
- * - **Native USD Processing:** Accepts payment amounts strictly in `USD` (major units) and converts
- *   them to integer cents (`unit_amount`) via {@see GatewayAbstract::buildRequestFields()} without
- *   requiring external currency conversion.
+ * - **Native Currency Processing:** Accepts supported currency amounts in major units and converts
+ *   them to the currency's minor units for Stripe without requiring external currency conversion.
  * - **Dual Checkout UI Support:** Supports both Stripe-hosted redirects (`checkout_mode => 'hosted'`,
  *   returning `checkout_url`) and inline modal checkouts (`checkout_mode => 'embedded'`, returning
  *   `checkout_code` / `client_secret` with `redirect_on_completion => 'never'` when no `success_url` is set).
@@ -48,7 +47,7 @@ final class STRIPE extends GatewayAbstract
     /**
      * Initialize a new Stripe Checkout Session.
      *
-     * Validates the unified USD input fields, maps them to Stripe's Checkout Session schema via
+     * Validates the currency-specific input fields, maps them to Stripe's Checkout Session schema via
      * {@see GatewayAbstract::buildRequestFields()}, creates the session via `\Stripe\StripeClient`,
      * and normalizes the response into a standardized 19-key array.
      *
@@ -80,8 +79,8 @@ final class STRIPE extends GatewayAbstract
      *     expires_at?: int|string|null
      * } $fields Unified payment initialization parameters:
      *   - `email` (required): Customer's email address (ignored if `customer` ID is provided).
-     *   - `amount` (required): Positive charge amount in `USD` (major units, e.g., `25.00`) that must round to at least one cent.
-     *   - `currency` (required): Must be `'USD'`.
+     *   - `amount` (required): Positive charge amount in the selected currency's major units. `JPY` amounts must be whole numbers.
+     *   - `currency` (required): One of `USD`, `EUR`, `GBP`, `CAD`, `AUD`, `CHF`, or `JPY`.
      *   - `customer` (optional): Existing Stripe Customer ID (`cus_...`); mutually exclusive with `customer_email`.
      *   - `reference` (optional): Merchant reference stored in `client_reference_id` and sent as Stripe's `idempotency_key`.
      *   - `success_url` (optional): Post-checkout redirect URL (`success_url` in hosted mode, `return_url` in embedded mode).
@@ -125,8 +124,8 @@ final class STRIPE extends GatewayAbstract
      *   - `checkout_mode`: Active UI mode (`'hosted'` or `'embedded'`).
      *   - `payment_mode`: Active billing mode (`'payment'` or `'subscription'`).
      *   - `message`: `'Checkout session created'` on success, or the Stripe API error message on failure.
-     *   - `amount`: Total session amount in `USD` (`float`).
-     *   - `currency`: Uppercase currency code (`'USD'`).
+     *   - `amount`: Total session amount in the selected major currency (`float`).
+     *   - `currency`: Uppercase currency code.
      *   - `email`: Customer email address.
      *   - `customer_data`: Customer details array (`id`, `email`, etc.).
      *   - `payment_methods`: Enabled Stripe `payment_method_types` array.
@@ -208,9 +207,9 @@ final class STRIPE extends GatewayAbstract
      *   - `checkout_status`: Lifecycle state of the session (`'open'`, `'complete'`, or `'expired'`).
      *   - `checkout_url`: Hosted checkout URL if session is still `'open'`, otherwise `null`.
      *   - `checkout_code`: Embedded `client_secret` if applicable, otherwise `null`.
-     *   - `amount`: Total amount settled by Stripe in `USD` (`float`, converted from cents).
-     *   - `amount_in_dollar`: Mirrors `amount` (`float`) since Stripe processes natively in `USD`.
-     *   - `currency`: Uppercase 3-letter ISO currency code (`'USD'`).
+     *   - `amount`: Total amount settled by Stripe in the selected major currency (`float`).
+     *   - `amount_in_dollar`: Mirrors `amount` for USD payments; `null` for other currencies.
+     *   - `currency`: Uppercase 3-letter ISO currency code.
      *   - `customer_data`: Merged customer object containing `id` (`cus_...`), `email`, `name`, `phone`, and `address`.
      *   - `subscription_data`: Contains `subscription` (`sub_...`) and/or `invoice` (`in_...`) IDs if subscription mode, else `[]`.
      *   - `metadata`: Custom key-value metadata attached during initialization.

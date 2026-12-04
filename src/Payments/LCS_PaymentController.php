@@ -13,7 +13,7 @@ use LCSNG\Tools\Payments\Gateways\STRIPE;
  * provider-specific constructor dependencies behind a single static factory method.
  *
  * ### Supported Gateways:
- * - `'paystack'` → {@see \LCSNG\Tools\Payments\Gateways\PAYSTACK} (requires `$secretKey` and `$ccApiKey`)
+ * - `'paystack'` → {@see \LCSNG\Tools\Payments\Gateways\PAYSTACK} (requires `$secretKey`; `$ccApiKey` is optional)
  * - `'stripe'`   → {@see \LCSNG\Tools\Payments\Gateways\STRIPE} (requires `$secretKey`)
  * - `'paypal'`   → {@see \LCSNG\Tools\Payments\Gateways\PAYPAL} (requires `$secretKey`)
  *
@@ -61,12 +61,12 @@ final class LCS_PaymentController
      *
      * @param string $gateway   Payment provider identifier (`'paystack'`, `'stripe'`, or `'paypal'`). Case-insensitive.
      * @param string $secretKey Provider secret API key (`sk_test_...` / `sk_live_...` for Paystack/Stripe, or PayPal secret).
-     * @param string $ccApiKey  Currency converter API key (`exchangerate-api`) for USD <-> NGN conversion.
-     *                          Required when `$gateway` is `'paystack'`; ignored for `'stripe'` and `'paypal'`.
+     * @param string $ccApiKey  Optional currency converter API key (`exchangerate-api`) used to estimate
+     *                          Paystack NGN amounts in USD during verification. Ignored for Stripe and PayPal.
      *
      * @return GatewayInterface Configured gateway adapter instance ready for payment initialization and verification.
      *
-     * @throws \InvalidArgumentException If `$gateway` is unsupported, `$secretKey` is empty, or `$ccApiKey` is missing for Paystack.
+     * @throws \InvalidArgumentException If `$gateway` is unsupported or `$secretKey` is empty.
      * @throws \RuntimeException If `'paypal'` is requested before its gateway adapter class is implemented.
      */
     public static function create(string $gateway, string $secretKey, string $ccApiKey = ''): GatewayInterface
@@ -118,17 +118,12 @@ final class LCS_PaymentController
      * Validate dependencies and instantiate the Paystack adapter.
      *
      * @param string $secretKey Trimmed Paystack secret key.
-     * @param string $ccApiKey  Trimmed currency converter API key.
+     * @param string $ccApiKey  Optional trimmed converter key for estimated NGN-to-USD verification values.
      * @return PAYSTACK
      *
-     * @throws \InvalidArgumentException If `$ccApiKey` is empty.
      */
     private static function createPaystack(string $secretKey, string $ccApiKey): PAYSTACK
     {
-        if ($ccApiKey === '') {
-            throw new \InvalidArgumentException('Currency converter API key ($ccApiKey) is required when initializing Paystack.');
-        }
-
         return new PAYSTACK($secretKey, $ccApiKey);
     }
 
